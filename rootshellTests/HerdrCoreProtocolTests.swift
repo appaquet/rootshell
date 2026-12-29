@@ -329,7 +329,182 @@ final class HerdrCoreOutlineTests: XCTestCase {
         }
     }
 
+    // MARK: Worktrees
+
+    func testProbeUsesLiveDirectoryWithoutSendingRemotePathsToGateway() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = try document([
+            space("local", tabs: [("a", ["a"])]),
+            space("remote", tabs: [("b", ["box/b"])])
+        ].joined(separator: ","))
+        var local = try terminal("a")
+        local.foreground = .init(pid: 42, name: "fish", argv: [], cwd: "/new")
+        let list = try rows([local, terminal("box/b", cwd: "/private/remote")])
+        let outline = topology.outline(rows: list)
+        var probes = HerdrCoreRepositoryProbe()
+        let request = try XCTUnwrap(probes.requests(for: outline, includeMachines: true).first)
+        XCTAssertEqual(request.paths, ["/new", "/srv"])
+    }
+
+    func testMalformedRepositoryReplyRetriesOnlyTheUnresolvedFolder() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = try document("")
+        let outline = topology.outline(rows: try rows([
+            terminal("a", cwd: "/new", labels: ["herdr.space": "one"]),
+            terminal("b", cwd: "/srv", labels: ["herdr.space": "two"])
+        ]))
+        var probes = HerdrCoreRepositoryProbe()
+        let request = try XCTUnwrap(probes.requests(for: outline, includeMachines: true).first)
+        // Git before 2.31 can echo an unsupported option and still exit successfully.
+        probes.receive(Data("repo\0--path-format=absolute\0.git\0none\0\0\0".utf8), for: request)
+        XCTAssertEqual(probes.requests(for: outline, includeMachines: true).first?.paths, ["/new"])
+    }
+
+    func testWorktreesWithCollidingLocalAndRemoteSpaceNames() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = try document("")
+        topology.documents["box"] = try document("")
+        let terminals = try [
+            terminal("a", cwd: "/linked", labels: ["herdr.space": "branch"]),
+            terminal("b", cwd: "/main", labels: ["herdr.space": "box/main"]),
+            terminal("box/a", cwd: "/linked", labels: ["herdr.space": "branch"]),
+            terminal("box/b", cwd: "/main", labels: ["herdr.space": "main"])
+        ]
+        var outline = topology.outline(rows: rows(terminals))
+        let machines = ["box": HerdrCore.Machine(id: "A", name: "box", state: "connected", temporary: false)]
+        var probes = HerdrCoreRepositoryProbe()
+        probes.confirmMachines(machines)
+        for request in probes.requests(for: outline, includeMachines: true) {
+            probes.receive(Data("repo\0/linked\0/main/.git\0repo\0/main\0/main/.git\0".utf8), for: request)
+        }
+        outline.nestWorktrees(using: probes)
+        XCTAssertEqual(outline.addresses, ["b", "a", "box/b", "box/a"])
+        XCTAssertEqual(outline.liveAddresses, outline.addresses)
+        XCTAssertEqual(Set(outline.spaces.map(\.id)).count, 4)
+        for address in ["b", "box/b"] {
+            let space = try XCTUnwrap(outline.space(of: address))
+            let owner = space.machine.map { HerdrCore.MachineRoute(name: $0, id: "A") }
+            let target = HerdrCoreLaunchTarget.space(space.id, owner: owner)
+            let params = try XCTUnwrap(target.parameters(coreID: "gateway", topology: topology,
+                                                        store: snapshot(terminals), machines: machines))
+            XCTAssertEqual(params.labels?["herdr.space"], address == "b" ? "box/main" : "main")
+            XCTAssertEqual(params.on, owner?.id)
+        }
+    }
+
+    func testWorktreesFollowFirstMainOnSameMachineInDisplayOrderOnly() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = try document("")
+        topology.documents["box"] = try document("")
+        let list = try rows([
+            terminal("a", cwd: "/linked", labels: ["herdr.space": "branch"]),
+            terminal("b", cwd: "/plain", labels: ["herdr.space": "other"]),
+            terminal("c", cwd: "/main", labels: ["herdr.space": "first"]),
+            terminal("d", cwd: "/main", labels: ["herdr.space": "second"]),
+            terminal("box/a", cwd: "/linked", labels: ["herdr.space": "branch"])
+        ])
+        var outline = topology.outline(rows: list)
+        var probes = HerdrCoreRepositoryProbe()
+        let machines = ["box": HerdrCore.Machine(id: "A", name: "box", state: "connected", temporary: false)]
+        probes.confirmMachines(machines)
+        let requests = probes.requests(for: outline, includeMachines: true)
+        let local = try XCTUnwrap(requests.first { $0.route == nil })
+        let remote = try XCTUnwrap(requests.first { $0.route?.name == "box" })
+        XCTAssertEqual(local.paths, ["/linked", "/main", "/plain"])
+        XCTAssertEqual(remote.route?.id, "A")
+        let linked = Data("repo\0/linked\0/main/.git\0".utf8)
+        probes.receive(linked, for: remote)
+        probes.receive(linked + Data("repo\0/main\0/main/.git\0none\0\0\0".utf8), for: local)
+        outline.nestWorktrees(using: probes)
+        XCTAssertEqual(outline.spaces.map(\.parent), [nil, nil, "first", nil, nil])
+        XCTAssertEqual(outline.liveAddresses, ["b", "c", "a", "d", "box/a"])
+        XCTAssertEqual(topology.outline(rows: list).addresses, ["a", "b", "c", "d", "box/a"])
+        XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
+    }
+
+    func testProbeRejectsOldRoutesWhileMachineDiscoveryIsPendingOrFailed() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = .init()
+        topology.documents["box"] = .init()
+        func spaces(_ directory: String) throws -> HerdrCoreOutline {
+            topology.outline(rows: try rows([
+                terminal("local", labels: ["herdr.space": "one"]),
+                terminal("box/a", cwd: directory, labels: ["herdr.space": "two"])
+            ]))
+        }
+        var probes = HerdrCoreRepositoryProbe()
+        func machines(_ id: String) -> [String: HerdrCore.Machine] {
+            ["box": .init(id: id, name: "box", state: "connected", temporary: false)]
+        }
+        probes.confirmMachines(machines("A"))
+        let initial = probes.requests(for: try spaces("/srv/app"), includeMachines: true)
+        let old = try XCTUnwrap(initial.first { $0.route != nil })
+        let local = try XCTUnwrap(initial.first { $0.route == nil })
+        XCTAssertTrue(probes.canDispatch(old))
+
+        // A replacement snapshot or terminal announcement invalidates queued work.
+        probes.invalidateMachines()
+        let outline = try spaces("/new-owner")
+        XCTAssertFalse(probes.canDispatch(old))
+        XCTAssertTrue(probes.canDispatch(local))
+        XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
+        probes.receive(Data("repo\0/srv/app\0/srv/app/.git\0".utf8), for: old)
+        XCTAssertNil(probes.repository(for: try XCTUnwrap(outline.space(of: "box/a"))))
+
+        // A superseded read and a failed follow-up cannot confirm the alias.
+        probes.confirmMachines(machines("A"), stale: true)
+        XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
+        probes.confirmMachines([:])
+        XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
+        probes.confirmMachines(machines("B"))
+        let current = try XCTUnwrap(probes.requests(for: outline, includeMachines: true).first)
+        XCTAssertEqual(current.route, .init(name: "box", id: "B"))
+        XCTAssertEqual(current.paths, ["/new-owner"])
+        XCTAssertFalse(probes.canDispatch(old))
+        XCTAssertTrue(probes.canDispatch(current))
+        probes.receive(Data("repo\0/new-owner\0/new-owner/.git\0".utf8), for: current)
+        let space = try XCTUnwrap(outline.space(of: "box/a"))
+        XCTAssertEqual(probes.repository(for: space)?.common, "/new-owner/.git")
+        probes.invalidateMachines()
+        XCTAssertNil(probes.repository(for: space))
+    }
+
+    func testProbeRetriesFailuresAndSkipsHiddenMachinesEvenWithOpenTabs() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents["box"] = try document("")
+        let list = try rows([terminal("box/a", labels: ["herdr.space": "a"])],
+                            includeMachines: false, keeping: ["box/a"])
+        let outline = topology.outline(rows: list)
+        XCTAssertEqual(outline.addresses, ["box/a"])
+        let machines = ["box": HerdrCore.Machine(id: "A", name: "box", state: "connected", temporary: false)]
+        var probes = HerdrCoreRepositoryProbe()
+        probes.confirmMachines(machines)
+        func requests(_ visible: Bool) -> [HerdrCoreRepositoryProbe.Request] {
+            probes.requests(for: outline, includeMachines: visible)
+        }
+        XCTAssertTrue(requests(false).isEmpty)
+        let request = try XCTUnwrap(requests(true).first)
+        XCTAssertTrue(requests(true).isEmpty)
+        probes.receive(Data("failed\0\0\0".utf8), for: request)
+        let retry = try XCTUnwrap(requests(true).first)
+        XCTAssertEqual(retry.paths, ["/srv/app"])
+        XCTAssertTrue(requests(false).isEmpty)
+        probes.receive(Data("none\0\0\0".utf8), for: retry)
+        XCTAssertEqual(requests(true).first?.paths, ["/srv/app"])
+    }
+
     // MARK: Wire
+
+    func testRepositoryProbeOnlyAcceptsCompleteSuccessfulOutput() throws {
+        func output(code: Int, timedOut: Bool = false, truncated: Bool = false) throws -> Data? {
+            let json = #"{"stdout":"YQBiAA==","code":\#(code),"timed_out":\#(timedOut),"truncated":\#(truncated)}"#
+            return try HerdrCore.decoder.decode(HerdrCore.ExecResult.self, from: Data(json.utf8)).output
+        }
+        XCTAssertEqual(try output(code: 0), Data("a\0b\0".utf8))
+        XCTAssertNil(try output(code: 1))
+        XCTAssertNil(try output(code: 0, timedOut: true))
+        XCTAssertNil(try output(code: 0, truncated: true))
+    }
 
     func testDocumentEventsNameTheirMachine() throws {
         var store = HerdrCoreTerminalStore()

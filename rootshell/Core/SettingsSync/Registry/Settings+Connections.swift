@@ -248,6 +248,9 @@ nonisolated extension Settings {
         static let herdrCoreShowBackground = SettingKey(
             "herdrCoreShowBackground", default: false, group: .multiplexer, configKey: "herdr-core-show-background",
             title: String(localized: "Show Background herdr-core Terminals", comment: "Setting title"))
+        static let herdrCoreGroupWorktrees = SettingKey(
+            "herdrCoreGroupWorktrees", default: false, group: .multiplexer, configKey: "herdr-core-group-worktrees",
+            title: String(localized: "Group herdr-core Git Worktrees", comment: "Setting title"))
         static let zmxSessionName = SettingKey(
             "zmxSessionName", default: "", group: .multiplexer, configKey: "zmx-session-name",
             title: String(localized: "zmx Session Name", comment: "Setting title"))
@@ -287,7 +290,7 @@ nonisolated extension Settings {
             herdrCustomCommand.erased, herdrSessionDiscovery.erased,
             herdrDiscoveryAttachMode.erased, herdrAutoHideGatewayOnAttach.erased, herdrControlHistoryLimitBytes.erased,
             herdrCoreSessionDiscovery.erased, herdrCoreHistoryLines.erased, herdrCoreShowFinished.erased,
-            herdrCoreShowMachines.erased, herdrCoreShowBackground.erased,
+            herdrCoreShowMachines.erased, herdrCoreShowBackground.erased, herdrCoreGroupWorktrees.erased,
             rexSessionDiscovery.erased, rexAutoHideServerTab.erased, rexRemoteControl.erased, rexMinimizedCorner.erased,
             zmxSessionName.erased, zmxCustomCommand.erased, zmxSessionDiscovery.erased, localSessionDiscovery.erased,
             remoteSessionDiscovery.erased, sessionDiscoverySortOrder.erased, tabExposeMultiplexer.erased,

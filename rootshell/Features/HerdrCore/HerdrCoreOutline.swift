@@ -30,12 +30,21 @@ nonisolated struct HerdrCoreOutline: Equatable, Sendable {
     }
 
     struct Space: Equatable, Identifiable, Sendable {
-        let id: String
+        let label: String
         let title: String
         /// The added machine it is on; nil for the core we dialed.
         let machine: String?
         let folder: String
         let tabs: [Tab]
+        /// The directory to inspect on the owning machine, not the launch directory.
+        let checkout: String
+        var parent: String?
+
+        // A local label can itself look like a qualified remote space.
+        var id: String {
+            if let machine { return "\(machine)/\(label)" }
+            return label.contains("/") ? "/\(label)" : label
+        }
 
         var displayTitle: String {
             machine.map { "\(title) · \($0)" } ?? title
@@ -44,7 +53,7 @@ nonisolated struct HerdrCoreOutline: Equatable, Sendable {
         var addresses: [String] { tabs.flatMap { $0.entries.map(\.address) } }
     }
 
-    /// In Herdr's order, the dialed core's before those of added machines.
+    /// Document order by machine, with linked checkouts grouped after their main space.
     fileprivate(set) var spaces: [Space] = []
     /// Terminals outside every space, and finished ones when shown.
     fileprivate(set) var loose: [Entry] = []
@@ -54,6 +63,32 @@ nonisolated struct HerdrCoreOutline: Equatable, Sendable {
     /// that explicitly lists it (nil is the gateway).
     fileprivate var helperPlacements: [String: Set<String?>] = [:]
     fileprivate var confirmedLayouts: Set<String?> = []
+
+    /// Group only the display outline. Launch placement still follows Herdr's
+    /// original documents, even when a machine or terminal is hidden.
+    mutating func nestWorktrees(using probe: HerdrCoreRepositoryProbe) {
+        var mains: [String?: [String: Int]] = [:]
+        for (index, space) in spaces.enumerated() {
+            guard let repo = probe.repository(for: space), !repo.linked,
+                  mains[space.machine]?[repo.common] == nil else { continue }
+            mains[space.machine, default: [:]][repo.common] = index
+        }
+        var children: [Int: [Space]] = [:]
+        var roots: [Int] = []
+        for (index, var space) in spaces.enumerated() {
+            if let repo = probe.repository(for: space), repo.linked,
+               let parent = mains[space.machine]?[repo.common] {
+                space.parent = spaces[parent].id
+                children[parent, default: []].append(space)
+            } else {
+                roots.append(index)
+            }
+        }
+        guard !children.isEmpty else { return }
+        spaces = roots.flatMap { [spaces[$0]] + (children[$0] ?? []) }
+        let live = Set(liveAddresses)
+        liveAddresses = addresses.filter(live.contains)
+    }
 
     /// Until the user selects a terminal, follow the first visible live row
     /// as the per-machine documents arrive. Preserve an explicit selection.
@@ -199,8 +234,7 @@ nonisolated extension HerdrCore.RunParams {
     mutating func place(in space: HerdrCoreOutline.Space, directory: String) {
         on = space.machine
         if cwd == nil, !directory.isEmpty { cwd = directory }
-        let id = space.machine.map { String(space.id.dropFirst($0.count + 1)) } ?? space.id
-        labels = ["herdr.space": id, "herdr.seen": "0"]
+        labels = ["herdr.space": space.label, "herdr.seen": "0"]
         keep = true
     }
 }
@@ -254,15 +288,18 @@ nonisolated struct HerdrCoreTopology: Sendable {
         for (machine, layout) in zip(machines, layouts) {
             for space in layout {
                 guard let first = space.tabs.lazy.flatMap(\.terminals).first.flatMap({ live[$0] }) else { continue }
+                // A local layout can name a remote terminal. Never probe its path here.
+                let cwd = first.workingDirectory.isEmpty ? first.cwd : first.workingDirectory
+                let checkout = first.machine == machine && !cwd.isEmpty ? cwd : space.folder
                 outline.spaces.append(.init(
-                    id: space.id,
+                    label: space.id,
                     title: Self.title(of: space, folder: first.workingDirectory),
                     machine: machine,
                     folder: space.folder,
                     tabs: space.tabs.filter { !$0.terminals.isEmpty }.map { tab in
                         .init(id: tab.id, name: tab.name.isEmpty ? nil : tab.name,
                               entries: tab.terminals.flatMap { groups.entries[$0] ?? [.init(address: $0, depth: 0)] })
-                    }))
+                    }, checkout: checkout))
             }
         }
         outline.loose = groups.loose.flatMap { groups.entries[$0] ?? [] }
@@ -293,7 +330,7 @@ nonisolated struct HerdrCoreTopology: Sendable {
     ) -> [LayoutSpace] {
         (documents[machine]?.spaces ?? []).map { space in
             LayoutSpace(
-                id: Self.qualify(space.id, machine), name: space.name, folder: space.folder,
+                id: space.id, name: space.name, folder: space.folder,
                 tabs: space.tabs.map { tab in
                     let addresses = tab.terminals.compactMap { id -> String? in
                         let address = Self.qualify(id, machine)
@@ -317,12 +354,11 @@ nonisolated struct HerdrCoreTopology: Sendable {
             guard let spaceLabel = terminal.labels["herdr.space"], !spaceLabel.isEmpty,
                   placed.insert(terminal.address).inserted else { continue }
             guard terminal.isLive else { continue }
-            let spaceID = Self.qualify(spaceLabel, machine)
             let tabLabel = terminal.labels["herdr.tab"].flatMap { $0.isEmpty ? nil : Self.qualify($0, machine) }
             let tabs = Set(spaces.flatMap { $0.tabs.map(\.id) })
             let tabID = tabLabel ?? Self.adoptedTabID(for: terminal.address, machine: machine, taken: tabs)
-            guard let index = spaces.firstIndex(where: { $0.id == spaceID }) else {
-                spaces.append(.init(id: spaceID, folder: terminal.workingDirectory,
+            guard let index = spaces.firstIndex(where: { $0.id == spaceLabel }) else {
+                spaces.append(.init(id: spaceLabel, folder: terminal.workingDirectory,
                                     tabs: [.init(id: tabID, terminals: [terminal.address])]))
                 continue
             }

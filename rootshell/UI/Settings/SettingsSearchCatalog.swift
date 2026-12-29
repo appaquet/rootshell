@@ -1094,6 +1094,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["machines", "remote", "spaces", "hide"]),
             row("mux-herdr-core-background", String(localized: "Show Background Terminals"), in: .multiplexerHerdrCore, icon: "square.stack.3d.down.right",
                 keywords: ["agent", "helpers", "hide"]),
+            row("mux-herdr-core-worktrees", String(localized: "Group Git Worktrees"), in: .multiplexerHerdrCore, icon: "arrow.triangle.branch",
+                keywords: ["git", "worktree", "spaces", "checkout"]),
             row("mux-auto-hide-rex-server", String(localized: "Auto-hide Server Tab"), in: .multiplexerRex, icon: "eye.slash",
                 keywords: ["server", "status", "gateway"]),
             row("mux-rex-remote-control", String(localized: "Remote Control"), in: .multiplexerRex, icon: "dot.radiowaves.left.and.right",

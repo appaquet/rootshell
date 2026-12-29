@@ -3562,21 +3562,29 @@ struct VerticalTabSidebar: View {
                 }
             }
 
+            func isCollapsed(_ id: String) -> Bool {
+                filter.isEmpty && collapsedGroups.contains(
+                    Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: id))
+            }
+
+            var visibleParent: String?
             for space in outline.spaces {
+                let nested = space.parent != nil && space.parent == visibleParent
+                let headerIndent = nested ? 2 : 1
                 let rows = terminalRows(
                     space.tabs.flatMap(\.entries),
-                    indent: outline.showsSpaceHeaders ? 2 : 1,
+                    indent: outline.showsSpaceHeaders ? headerIndent + 1 : 1,
                     showsAll: gatewayMatches || space.displayTitle.lowercased().contains(filter))
                 if outline.showsSpaceHeaders {
-                    if rows.isEmpty { continue }
-                    let collapsed = filter.isEmpty && collapsedGroups.contains(
-                        Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: space.id))
+                    if rows.isEmpty || space.parent.map(isCollapsed) == true { continue }
+                    if space.parent == nil { visibleParent = space.id }
+                    let collapsed = isCollapsed(space.id)
                     children.append(SidebarRow(
                         tab: gateway,
                         kind: .herdrWorkspaceHeader(
                             ownerID: ownerID, workspaceId: space.id, title: space.displayTitle,
                             count: space.tabs.count, collapsed: collapsed),
-                        flatIndex: flatIndex, indentLevel: 1))
+                        flatIndex: flatIndex, indentLevel: headerIndent))
                     if collapsed { continue }
                 }
                 children += rows

@@ -99,6 +99,7 @@ struct HerdrCoreGatewayView: View {
                 }
             } else if outline.showsSpaceHeaders {
                 ForEach(outline.spaces) { space in
+                    let indent: CGFloat = space.parent == nil ? 0 : 12
                     HStack {
                         Label(space.displayTitle, systemImage: "square.grid.2x2")
                             .lineLimit(1)
@@ -111,7 +112,9 @@ struct HerdrCoreGatewayView: View {
                             .accessibilityLabel("New terminal in \(space.displayTitle)")
                     }
                     .font(.subheadline.weight(.semibold))
+                    .padding(.leading, indent)
                     card(space.tabs.flatMap(\.entries))
+                        .padding(.leading, indent)
                 }
                 if !outline.loose.isEmpty {
                     Label("Other Terminals", systemImage: "terminal")

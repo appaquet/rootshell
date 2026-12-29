@@ -108,6 +108,7 @@ final class HerdrCoreController {
     }
     private var showMachines: Bool { SettingsStore.shared.value(Settings.Multiplexer.herdrCoreShowMachines) }
     private var showBackground: Bool { SettingsStore.shared.value(Settings.Multiplexer.herdrCoreShowBackground) }
+    private var groupWorktrees: Bool { SettingsStore.shared.value(Settings.Multiplexer.herdrCoreGroupWorktrees) }
     var lastActionError: String? {
         didSet { failedLaunchTarget = nil }
     }
@@ -136,6 +137,7 @@ final class HerdrCoreController {
     // MARK: - Space documents
 
     @ObservationIgnored private var topology = HerdrCoreTopology()
+    @ObservationIgnored private var repositories = HerdrCoreRepositoryProbe()
     private var machines: [String: HerdrCore.Machine] = [:]
     @ObservationIgnored private var readingMachines = false
     @ObservationIgnored private var machinesStale = false
@@ -286,7 +288,8 @@ final class HerdrCoreController {
         ) { note in
             let keys = note.userInfo?[SettingsChange.userInfoKeys] as? [String] ?? []
             guard keys.contains(Settings.Multiplexer.herdrCoreShowMachines.name)
-                  || keys.contains(Settings.Multiplexer.herdrCoreShowBackground.name) else { return }
+                  || keys.contains(Settings.Multiplexer.herdrCoreShowBackground.name)
+                  || keys.contains(Settings.Multiplexer.herdrCoreGroupWorktrees.name) else { return }
             MainActor.assumeIsolated {
                 for controller in all { controller.refreshRows() }
             }
@@ -392,6 +395,8 @@ final class HerdrCoreController {
             staleDocuments.removeAll()
             failedDocuments.removeAll()
             topology.unconfirmed = Set(topology.documents.keys)
+            repositories = HerdrCoreRepositoryProbe()
+            if hello.methods.contains("machine.list") { repositories.confirmMachines(machines) }
             refreshRows()
             readDocument(on: nil)
             readMachineDocuments()
@@ -581,13 +586,14 @@ final class HerdrCoreController {
         case .added(let address), .updated(let address):
             if case .event(let event) = notification {
                 switch event.change {
-                case .created, .foreground: refreshProgram(address)
+                case .created(let terminal):
+                    refreshProgram(address)
+                    // A reused alias can announce the same address again.
+                    if terminal.machine != nil { refreshMachines() }
+                case .foreground:
+                    refreshProgram(address)
                 default: break
                 }
-            }
-            // A rename is a burst of removed/created events, with no doc event.
-            if case .added = effect, let machine = store.terminals[address]?.machine {
-                discoverMachine(machine, recheck: true)
             }
             // A relay can announce a recovered terminal as `created` again
             // instead of `restarted`; an open tab without a stream follows it.
@@ -655,14 +661,14 @@ final class HerdrCoreController {
     // MARK: - Spaces
 
     private func reloadSpaces() {
+        repositories = HerdrCoreRepositoryProbe()
         readDocument(on: nil)
         refreshMachines()
     }
 
-    private func discoverMachine(_ name: String, recheck: Bool = false) {
+    private func discoverMachine(_ name: String) {
         // An empty machine can be renamed without a single terminal event.
-        // A new terminal under an existing alias may be its new owner's.
-        guard recheck || machines[name] == nil, discoveringMachines.insert(name).inserted else { return }
+        guard machines[name] == nil, discoveringMachines.insert(name).inserted else { return }
         refreshMachines()
     }
 
@@ -684,6 +690,8 @@ final class HerdrCoreController {
 
     /// One request in flight and at most one follow-up per burst of changes.
     private func refreshMachines() {
+        // A reused alias must not receive paths until the latest read succeeds.
+        repositories.invalidateMachines()
         guard let channel, isActive, hello?.methods.contains("machine.list") == true else { return }
         guard !readingMachines else {
             machinesStale = true
@@ -698,6 +706,7 @@ final class HerdrCoreController {
             self.discoveringMachines.removeAll()
             if let result {
                 self.replaceMachines(result.machines)
+                self.repositories.confirmMachines(self.machines, stale: self.machinesStale)
                 self.refreshPrograms()
                 self.refreshOutline()
                 self.readMachineDocuments()
@@ -754,15 +763,46 @@ final class HerdrCoreController {
         }
     }
 
-    private func refreshOutline() {
-        let next = topology.outline(rows: rows, includeBackground: showBackground, keeping: openAddresses)
+    private func refreshOutline(probe: Bool = true) {
+        var next = topology.outline(rows: rows, includeBackground: showBackground, keeping: openAddresses)
+        if groupWorktrees, isActive,
+           hello?.methods.contains("machine.exec") == true, let channel {
+            if probe {
+                for request in repositories.requests(for: next, includeMachines: showMachines) {
+                    probeRepositories(request, on: channel)
+                }
+            }
+            next.nestWorktrees(using: repositories)
+        } else {
+            repositories.clearLookups()
+        }
         guard next != outline else { return }
         selectedAddress = next.selection(keeping: selectedAddress, from: outline)
         outline = next
         applyOutlineToTabs()
     }
 
-    /// Open tabs take the names and the order Herdr gives them.
+    private func probeRepositories(_ request: HerdrCoreRepositoryProbe.Request, on channel: HerdrCoreChannel) {
+        let params = HerdrCore.ExecParams(
+            argv: HerdrCoreRepositoryProbe.argv(paths: request.paths), on: request.route?.id, timeout: 10)
+        Task { [weak self] in
+            guard self?.channel === channel, self?.isActive == true, self?.groupWorktrees == true,
+                  request.route == nil || self?.showMachines == true else { return }
+            guard self?.repositories.canDispatch(request) == true else {
+                // Some paths may have disappeared while the task was queued.
+                self?.repositories.receive(nil, for: request)
+                self?.refreshOutline()
+                return
+            }
+            let reply = try? await channel.request("machine.exec", params, as: HerdrCore.ExecResult.self)
+            guard let self, self.channel === channel else { return }
+            self.repositories.receive(reply?.output, for: request)
+            // A failed path waits for an external change, never its own reply.
+            self.refreshOutline(probe: false)
+        }
+    }
+
+    /// Open tabs take Herdr's names and the outline's grouped display order.
     private func applyOutlineToTabs() {
         for (address, tab) in tabs {
             let name = outline.tabName(of: address)
@@ -779,7 +819,7 @@ final class HerdrCoreController {
         orderTabs()
     }
 
-    /// Puts open tabs in Herdr's order, in the places they already hold.
+    /// Reorders open tabs within their existing slots, with worktrees after their main checkout.
     func orderTabs() {
         tabOrderDeferredForDrag = false
         guard !outline.spaces.isEmpty else { return }

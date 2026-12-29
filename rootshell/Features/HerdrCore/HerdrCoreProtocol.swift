@@ -267,6 +267,21 @@ nonisolated enum HerdrCore {
         let machines: [Machine]
     }
 
+    struct ExecParams: Encodable {
+        let argv: [String]
+        let on: String?
+        let timeout: Int
+    }
+
+    struct ExecResult: Decodable, Sendable {
+        let stdout: Data
+        let code: Int?
+        let timed_out: Bool
+        let truncated: Bool
+
+        var output: Data? { code == 0 && !timed_out && !truncated ? stdout : nil }
+    }
+
     /// The public address is a display name. Route confirmed operations by
     /// permanent id so even a name change after validation can't redirect them.
     struct TerminalIdentity: Sendable, Equatable {

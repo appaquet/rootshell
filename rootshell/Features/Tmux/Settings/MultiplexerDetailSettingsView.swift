@@ -160,6 +160,13 @@ struct MultiplexerDetailSettingsView: View {
                         icon: "square.stack.3d.down.right"
                     )
                     .themedRow()
+                    SettingDescribedToggle(
+                        Settings.Multiplexer.herdrCoreGroupWorktrees,
+                        title: "Group Git Worktrees",
+                        description: "Show worktrees under their main checkout. Runs a read-only Git check for each space on visible machines.",
+                        icon: "arrow.triangle.branch"
+                    )
+                    .themedRow()
                 } header: {
                     Text("Terminals")
                 } footer: {
