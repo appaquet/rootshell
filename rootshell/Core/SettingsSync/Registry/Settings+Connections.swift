@@ -249,7 +249,7 @@ nonisolated extension Settings {
             "herdrCoreShowBackground", default: false, group: .multiplexer, configKey: "herdr-core-show-background",
             title: String(localized: "Show Background herdr-core Terminals", comment: "Setting title"))
         static let herdrCoreGroupWorktrees = SettingKey(
-            "herdrCoreGroupWorktrees", default: false, group: .multiplexer, configKey: "herdr-core-group-worktrees",
+            "herdrCoreGroupWorktrees", default: true, group: .multiplexer, configKey: "herdr-core-group-worktrees",
             title: String(localized: "Group herdr-core Git Worktrees", comment: "Setting title"))
         static let zmxSessionName = SettingKey(
             "zmxSessionName", default: "", group: .multiplexer, configKey: "zmx-session-name",
