@@ -32,6 +32,15 @@ nonisolated struct HerdrCoreTerminalStore: Sendable {
         case documentChanged(name: String?, machine: String?)
         /// Rebuilt from a snapshot; treat everything as changed.
         case reset
+
+        /// Labels can introduce an unseen record, and a relay can repeat a
+        /// creation for an existing address after its machine alias changes.
+        func announcesTerminal(_ notification: HerdrCore.Notification) -> Bool {
+            if case .added = self { return true }
+            guard case .updated = self, case .event(let event) = notification,
+                  case .created = event.change else { return false }
+            return true
+        }
     }
 
     init() {}

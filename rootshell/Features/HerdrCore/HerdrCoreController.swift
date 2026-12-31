@@ -586,14 +586,12 @@ final class HerdrCoreController {
         case .added(let address), .updated(let address):
             if case .event(let event) = notification {
                 switch event.change {
-                case .created(let terminal):
-                    refreshProgram(address)
-                    // A reused alias can announce the same address again.
-                    if terminal.machine != nil { refreshMachines() }
-                case .foreground:
-                    refreshProgram(address)
+                case .created, .foreground: refreshProgram(address)
                 default: break
                 }
+            }
+            if effect.announcesTerminal(notification), store.terminals[address]?.machine != nil {
+                refreshMachines()
             }
             // A relay can announce a recovered terminal as `created` again
             // instead of `restarted`; an open tab without a stream follows it.
@@ -710,6 +708,8 @@ final class HerdrCoreController {
                 self.refreshPrograms()
                 self.refreshOutline()
                 self.readMachineDocuments()
+            } else {
+                self.repositories.confirmMachines(nil, stale: self.machinesStale)
             }
             if self.machinesStale {
                 self.machinesStale = false
@@ -768,6 +768,8 @@ final class HerdrCoreController {
         if groupWorktrees, isActive,
            hello?.methods.contains("machine.exec") == true, let channel {
             if probe {
+                // A failed discovery waits for a fresh change, not a timer or its own reply.
+                if showMachines && repositories.needsMachineRefresh { refreshMachines() }
                 for request in repositories.requests(for: next, includeMachines: showMachines) {
                     probeRepositories(request, on: channel)
                 }

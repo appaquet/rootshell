@@ -1295,7 +1295,8 @@ struct VerticalTabSidebar: View {
         // A Herdr space can have no terminal open as a tab.
         for controller in HerdrCoreController.all {
             for space in controller.outline.spaces {
-                known.insert(Self.herdrWorkspaceCollapseKey(ownerID: controller.gatewayUUID, workspaceId: space.id))
+                let id = controller.outline.collapseID(for: space.id)
+                known.insert(Self.herdrWorkspaceCollapseKey(ownerID: controller.gatewayUUID, workspaceId: id))
             }
         }
         // An attached Rex session can temporarily have no tab.
@@ -1326,7 +1327,9 @@ struct VerticalTabSidebar: View {
     }
 
     private func toggleHerdrWorkspaceCollapse(ownerID: UUID, workspaceId: String) {
-        let key = Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: workspaceId)
+        let outline = HerdrCoreController.controller(forGateway: ownerID)?.outline
+        let id = outline?.collapseID(for: workspaceId) ?? workspaceId
+        let key = Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: id)
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             if collapsedGroups.contains(key) {
                 collapsedGroups.remove(key)
@@ -3564,7 +3567,7 @@ struct VerticalTabSidebar: View {
 
             func isCollapsed(_ id: String) -> Bool {
                 filter.isEmpty && collapsedGroups.contains(
-                    Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: id))
+                    Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: outline.collapseID(for: id)))
             }
 
             var visibleParent: String?

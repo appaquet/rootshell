@@ -17,7 +17,7 @@ nonisolated struct HerdrCoreRepositoryProbe {
     }
 
     struct Repository {
-        let common: String
+        let common: [UInt8]
         let linked: Bool
     }
 
@@ -28,18 +28,25 @@ nonisolated struct HerdrCoreRepositoryProbe {
     }
 
     private var routes: [String: HerdrCore.MachineRoute] = [:]
-    private var batches: [String?: [String: Lookup]] = [:]
+    // Remote filesystems may distinguish canonically equivalent Unicode spellings.
+    private var batches: [String?: [[UInt8]: Lookup]] = [:]
+    private(set) var needsMachineRefresh = false
 
     /// An alias may already refer to a different computer. Keep local
     /// lookups, but retire remote results and queued commands immediately.
     mutating func invalidateMachines() {
+        needsMachineRefresh = false
         routes.removeAll()
         batches = batches.filter { $0.key == nil }
     }
 
-    mutating func confirmMachines(_ machines: [String: HerdrCore.Machine], stale: Bool = false) {
+    mutating func confirmMachines(_ machines: [String: HerdrCore.Machine]?, stale: Bool = false) {
         invalidateMachines()
         guard !stale else { return }
+        guard let machines else {
+            needsMachineRefresh = true
+            return
+        }
         routes = machines.compactMapValues { machine in
             guard machine.isConnected, machine.temporary != true, let id = machine.id, !id.isEmpty else { return nil }
             return .init(name: machine.name, id: id)
@@ -55,25 +62,25 @@ nonisolated struct HerdrCoreRepositoryProbe {
         if let route = request.route, routes[route.name] != route { return false }
         guard let batch = batches[request.route?.name] else { return false }
         return request.paths.allSatisfy { path in
-            if case .pending(request.id) = batch[path] { return true }
+            if case .pending(request.id) = batch[Array(path.utf8)] { return true }
             return false
         }
     }
 
     func repository(for space: HerdrCoreOutline.Space) -> Repository? {
-        guard case .repository(let repo) = batches[space.machine]?[space.checkout] else { return nil }
+        guard case .repository(let repo) = batches[space.machine]?[Array(space.checkout.utf8)] else { return nil }
         return repo
     }
 
     /// Only a fresh change retries a failed lookup. A hidden machine may
     /// still have open tabs, so the presence of a space isn't permission.
     mutating func requests(for outline: HerdrCoreOutline, includeMachines: Bool) -> [Request] {
-        var folders: [String?: Set<String>] = [:]
+        var folders: [String?: Set<[UInt8]>] = [:]
         for space in outline.spaces where space.checkout.hasPrefix("/") && !space.checkout.utf8.contains(0) {
             if let name = space.machine {
                 guard includeMachines, routes[name] != nil else { continue }
             }
-            folders[space.machine, default: []].insert(space.checkout)
+            folders[space.machine, default: []].insert(Array(space.checkout.utf8))
         }
 
         batches = batches.filter { folders[$0.key] != nil }
@@ -82,7 +89,9 @@ nonisolated struct HerdrCoreRepositoryProbe {
             var batch = (batches[machine] ?? [:]).filter { paths.contains($0.key) }
             let missing = paths.subtracting(batch.keys)
             if !missing.isEmpty {
-                let request = Request(route: machine.flatMap { routes[$0] }, paths: missing.sorted())
+                let ordered = missing.sorted { $0.lexicographicallyPrecedes($1) }
+                let request = Request(route: machine.flatMap { routes[$0] },
+                                      paths: ordered.map { String(decoding: $0, as: UTF8.self) })
                 for path in missing { batch[path] = .pending(request.id) }
                 requests.append(request)
             }
@@ -96,7 +105,8 @@ nonisolated struct HerdrCoreRepositoryProbe {
     mutating func receive(_ output: Data?, for request: Request) {
         guard var batch = batches[request.route?.name] else { return }
         let fields = output?.split(separator: 0, omittingEmptySubsequences: false)
-        for (index, path) in request.paths.enumerated() {
+        for (index, folder) in request.paths.enumerated() {
+            let path = Array(folder.utf8)
             guard case .pending(request.id) = batch[path] else { continue }
             batch[path] = nil
             guard let fields, fields.count == request.paths.count * 3 + 1, fields.last?.isEmpty == true else { continue }
@@ -107,7 +117,8 @@ nonisolated struct HerdrCoreRepositoryProbe {
                       let common = String(data: fields[i + 2], encoding: .utf8), common.hasPrefix("/") else { continue }
                 // Match Herdr: a separate Git directory also looks linked, so
                 // such a main checkout cannot act as a worktree parent.
-                batch[path] = .repository(Repository(common: common, linked: common != "\(top)/.git"))
+                let linked = !common.utf8.elementsEqual("\(top)/.git".utf8)
+                batch[path] = .repository(Repository(common: Array(common.utf8), linked: linked))
             case "none":
                 batch[path] = .outside
             default: break

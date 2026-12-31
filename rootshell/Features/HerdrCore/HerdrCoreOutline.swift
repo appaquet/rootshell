@@ -63,11 +63,21 @@ nonisolated struct HerdrCoreOutline: Equatable, Sendable {
     /// that explicitly lists it (nil is the gateway).
     fileprivate var helperPlacements: [String: Set<String?>] = [:]
     fileprivate var confirmedLayouts: Set<String?> = []
+    fileprivate var localSlashLabels: Set<String> = []
+
+    /// Keep the local label as its saved sidebar key, even when machines are hidden.
+    /// Only disambiguate a remote key that actually overlaps a local label.
+    func collapseID(for id: String) -> String {
+        if id.hasPrefix("/") { return String(id.dropFirst()) }
+        var key = id
+        while localSlashLabels.contains(key) { key = "/" + key }
+        return key
+    }
 
     /// Group only the display outline. Launch placement still follows Herdr's
     /// original documents, even when a machine or terminal is hidden.
     mutating func nestWorktrees(using probe: HerdrCoreRepositoryProbe) {
-        var mains: [String?: [String: Int]] = [:]
+        var mains: [String?: [[UInt8]: Int]] = [:]
         for (index, space) in spaces.enumerated() {
             guard let repo = probe.repository(for: space), !repo.linked,
                   mains[space.machine]?[repo.common] == nil else { continue }
@@ -291,6 +301,7 @@ nonisolated struct HerdrCoreTopology: Sendable {
                 // A local layout can name a remote terminal. Never probe its path here.
                 let cwd = first.workingDirectory.isEmpty ? first.cwd : first.workingDirectory
                 let checkout = first.machine == machine && !cwd.isEmpty ? cwd : space.folder
+                if machine == nil && space.id.contains("/") { outline.localSlashLabels.insert(space.id) }
                 outline.spaces.append(.init(
                     label: space.id,
                     title: Self.title(of: space, folder: first.workingDirectory),

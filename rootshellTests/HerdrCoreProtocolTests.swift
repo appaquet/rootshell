@@ -267,6 +267,18 @@ final class HerdrCoreStoreTests: XCTestCase {
         XCTAssertEqual(store.apply(try event(57, "title", terminal: "t9", data: #"{"title":"x"}"#)), .none)
     }
 
+    func testRemoteAdditionsAndReannouncementsRecheckMachineOwnership() throws {
+        var store = HerdrCoreTerminalStore()
+        let record = terminalJSON("box/t4")
+        let labels = #"{"labels":{},"record":\#(record)}"#
+        let added = try event(1, "labels", terminal: "box/t4", data: labels)
+        let updated = try event(2, "labels", terminal: "box/t4", data: labels)
+        let repeated = try event(3, "created", terminal: "box/t4", data: record)
+        XCTAssertTrue(store.apply(added).announcesTerminal(added))
+        XCTAssertFalse(store.apply(updated).announcesTerminal(updated))
+        XCTAssertTrue(store.apply(repeated).announcesTerminal(repeated))
+    }
+
     func testLabelsEventCanIntroduceRecord() throws {
         var store = HerdrCoreTerminalStore()
         store.reset(seq: 1, terminals: [])
@@ -360,6 +372,35 @@ final class HerdrCoreOutlineTests: XCTestCase {
         XCTAssertEqual(probes.requests(for: outline, includeMachines: true).first?.paths, ["/new"])
     }
 
+    func testRepositoryPathsUseFilesystemBytes() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = .init()
+        let first = "/e\u{301}"
+        let second = "/é"
+        var outline = topology.outline(rows: try rows([
+            terminal("a", cwd: first, labels: ["herdr.space": "main"]),
+            terminal("b", cwd: second, labels: ["herdr.space": "linked"])
+        ]))
+        var probes = HerdrCoreRepositoryProbe()
+        let request = try XCTUnwrap(probes.requests(for: outline, includeMachines: true).first)
+        XCTAssertEqual(request.paths.map { Data($0.utf8) }, [Data(first.utf8), Data(second.utf8)])
+        let reply = "repo\0\(first)\0\(first)/.git\0repo\0/other\0\(second)/.git\0"
+        probes.receive(Data(reply.utf8), for: request)
+        XCTAssertEqual(probes.repository(for: try XCTUnwrap(outline.space(of: "b")))?.linked, true)
+        outline.nestWorktrees(using: probes)
+        XCTAssertEqual(outline.spaces.map(\.parent), [nil, nil])
+    }
+
+    func testSlashLabelKeepsItsSidebarKeyWithoutACollision() throws {
+        var topology = HerdrCoreTopology()
+        topology.documents[nil] = .init()
+        let outline = topology.outline(rows: try rows([
+            terminal("a", labels: ["herdr.space": "project/branch"])
+        ]))
+        let space = try XCTUnwrap(outline.space(of: "a"))
+        XCTAssertEqual(outline.collapseID(for: space.id), "project/branch")
+    }
+
     func testWorktreesWithCollidingLocalAndRemoteSpaceNames() throws {
         var topology = HerdrCoreTopology()
         topology.documents[nil] = try document("")
@@ -380,7 +421,10 @@ final class HerdrCoreOutlineTests: XCTestCase {
         outline.nestWorktrees(using: probes)
         XCTAssertEqual(outline.addresses, ["b", "a", "box/b", "box/a"])
         XCTAssertEqual(outline.liveAddresses, outline.addresses)
-        XCTAssertEqual(Set(outline.spaces.map(\.id)).count, 4)
+        XCTAssertEqual(outline.spaces.map(\.id), ["/box/main", "branch", "box/main", "box/branch"])
+        XCTAssertEqual(outline.spaces.map(\.parent), [nil, "/box/main", nil, "box/main"])
+        XCTAssertEqual(outline.spaces.map { outline.collapseID(for: $0.id) },
+                       ["box/main", "branch", "/box/main", "box/branch"])
         for address in ["b", "box/b"] {
             let space = try XCTUnwrap(outline.space(of: address))
             let owner = space.machine.map { HerdrCore.MachineRoute(name: $0, id: "A") }
@@ -444,27 +488,29 @@ final class HerdrCoreOutlineTests: XCTestCase {
 
         // A replacement snapshot or terminal announcement invalidates queued work.
         probes.invalidateMachines()
-        let outline = try spaces("/new-owner")
+        let outline = try spaces("/srv/app")
         XCTAssertFalse(probes.canDispatch(old))
         XCTAssertTrue(probes.canDispatch(local))
         XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
-        probes.receive(Data("repo\0/srv/app\0/srv/app/.git\0".utf8), for: old)
         XCTAssertNil(probes.repository(for: try XCTUnwrap(outline.space(of: "box/a"))))
 
         // A superseded read and a failed follow-up cannot confirm the alias.
         probes.confirmMachines(machines("A"), stale: true)
         XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
-        probes.confirmMachines([:])
+        probes.confirmMachines(nil)
+        XCTAssertTrue(probes.needsMachineRefresh)
         XCTAssertTrue(probes.requests(for: outline, includeMachines: true).isEmpty)
         probes.confirmMachines(machines("B"))
         let current = try XCTUnwrap(probes.requests(for: outline, includeMachines: true).first)
         XCTAssertEqual(current.route, .init(name: "box", id: "B"))
-        XCTAssertEqual(current.paths, ["/new-owner"])
+        XCTAssertFalse(probes.needsMachineRefresh)
+        XCTAssertEqual(current.paths, ["/srv/app"])
         XCTAssertFalse(probes.canDispatch(old))
+        probes.receive(Data("repo\0/srv/app\0/old/.git\0".utf8), for: old)
         XCTAssertTrue(probes.canDispatch(current))
-        probes.receive(Data("repo\0/new-owner\0/new-owner/.git\0".utf8), for: current)
+        probes.receive(Data("repo\0/srv/app\0/new-owner/.git\0".utf8), for: current)
         let space = try XCTUnwrap(outline.space(of: "box/a"))
-        XCTAssertEqual(probes.repository(for: space)?.common, "/new-owner/.git")
+        XCTAssertEqual(probes.repository(for: space)?.common, Array("/new-owner/.git".utf8))
         probes.invalidateMachines()
         XCTAssertNil(probes.repository(for: space))
     }
